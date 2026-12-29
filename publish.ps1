@@ -18,13 +18,14 @@ dotnet publish $project `
     -c Release `
     -r win-x64 `
     --self-contained true `
-    -p:PublishSingleFile=true `
-    -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:PublishSingleFile=false `
+    -p:SatelliteResourceLanguages=en `
+    -p:DebugType=none `
     -o $publishDir
 
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 
-Copy-Item -Path "YtMp4\tools" -Destination $publishDir -Recurse -Force
+# yt-dlp / ffmpeg / deno are no longer bundled; the app downloads them on first run.
 
 @"
 YtMp4 - YouTube to MP4 Downloader

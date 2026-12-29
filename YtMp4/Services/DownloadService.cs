@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -38,10 +39,46 @@ public class DownloadService
     private static bool _ytDlpUpdateChecked;
     private static readonly SemaphoreSlim UpdateLock = new(1, 1);
 
-    private string ToolsDir => Path.Combine(AppContext.BaseDirectory, "tools");
+    // Tools are downloaded on first run into a per-user, always-writable folder
+    // (works for zip installs and Program Files/winget installs alike).
+    public static readonly string AppDataDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "YtMp4");
 
-    private string LogsDir => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "YtMp4", "logs");
+    private string ToolsDir => Path.Combine(AppDataDir, "tools");
+
+    // Older releases bundled tools next to the exe; still honour them if present.
+    private static string LegacyToolsDir => Path.Combine(AppContext.BaseDirectory, "tools");
+
+    private string LogsDir => Path.Combine(AppDataDir, "logs");
+
+    private const string FfmpegZipUrl =
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip";
+    private const string DenoZipUrl =
+        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+
+    private static readonly SemaphoreSlim ToolsLock = new(1, 1);
+
+    // Written once all tools are present; if they later vanish, antivirus is the usual culprit.
+    private string ToolsMarker => Path.Combine(AppDataDir, ".tools-installed");
+
+    /// <summary>
+    /// True when a failure looks like antivirus interference: Windows reports the file as
+    /// infected (ERROR_VIRUS_INFECTED / ERROR_VIRUS_DELETED), or tools that were installed
+    /// before have disappeared.
+    /// </summary>
+    public bool LooksLikeAntivirusBlock(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+        {
+            if (e is System.ComponentModel.Win32Exception w && (w.NativeErrorCode == 225 || w.NativeErrorCode == 226))
+                return true;
+            if (e.Message.Contains("virus", StringComparison.OrdinalIgnoreCase) ||
+                e.Message.Contains("potentially unwanted", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        bool toolsMissing = !File.Exists(GetYtDlpPath()) || GetFfmpegDir() == null;
+        return toolsMissing && File.Exists(ToolsMarker);
+    }
 
     public string? LastLogFilePath { get; private set; }
 
@@ -49,6 +86,8 @@ public class DownloadService
     {
         var local = Path.Combine(ToolsDir, "yt-dlp.exe");
         if (File.Exists(local)) return local;
+        var legacy = Path.Combine(LegacyToolsDir, "yt-dlp.exe");
+        if (File.Exists(legacy)) return legacy;
         var onPath = FindOnPath("yt-dlp.exe");
         return onPath ?? local;
     }
@@ -57,6 +96,8 @@ public class DownloadService
     {
         if (File.Exists(Path.Combine(ToolsDir, "ffmpeg.exe")))
             return ToolsDir;
+        if (File.Exists(Path.Combine(LegacyToolsDir, "ffmpeg.exe")))
+            return LegacyToolsDir;
         var onPath = FindOnPath("ffmpeg.exe");
         if (onPath != null)
             return Path.GetDirectoryName(onPath);
@@ -67,7 +108,128 @@ public class DownloadService
     {
         var local = Path.Combine(ToolsDir, "deno.exe");
         if (File.Exists(local)) return local;
+        var legacy = Path.Combine(LegacyToolsDir, "deno.exe");
+        if (File.Exists(legacy)) return legacy;
         return FindOnPath("deno.exe");
+    }
+
+    /// <summary>
+    /// Downloads ffmpeg and deno into the per-user tools folder if they are not
+    /// already available (yt-dlp is handled by <see cref="EnsureYtDlpUpdatedAsync"/>).
+    /// </summary>
+    public async Task EnsureToolsAsync(
+        IProgress<DownloadProgress>? progress,
+        StringBuilder? log,
+        object? logLock,
+        CancellationToken cancellationToken)
+    {
+        if (GetFfmpegDir() != null && GetDenoPath() != null)
+        {
+            MarkToolsInstalled();
+            return;
+        }
+
+        await ToolsLock.WaitAsync(cancellationToken);
+        try
+        {
+            Directory.CreateDirectory(ToolsDir);
+
+            if (GetFfmpegDir() == null)
+            {
+                await DownloadAndExtractAsync(
+                    "FFmpeg", FfmpegZipUrl,
+                    // Shared build: ffmpeg.exe + its DLLs live in the archive's bin/ folder.
+                    name => name.Contains("/bin/", StringComparison.OrdinalIgnoreCase) &&
+                            (name.EndsWith("ffmpeg.exe", StringComparison.OrdinalIgnoreCase) ||
+                             name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)),
+                    progress, log, logLock, cancellationToken);
+            }
+
+            if (GetDenoPath() == null)
+            {
+                await DownloadAndExtractAsync(
+                    "Deno", DenoZipUrl,
+                    name => name.EndsWith("deno.exe", StringComparison.OrdinalIgnoreCase),
+                    progress, log, logLock, cancellationToken);
+            }
+        }
+        finally
+        {
+            ToolsLock.Release();
+        }
+
+        if (GetFfmpegDir() == null)
+            throw new FileNotFoundException($"ffmpeg.exe could not be downloaded to: {ToolsDir}");
+        MarkToolsInstalled();
+    }
+
+    private void MarkToolsInstalled()
+    {
+        try
+        {
+            if (!File.Exists(ToolsMarker) && File.Exists(GetYtDlpPath()))
+                File.WriteAllText(ToolsMarker, DateTime.UtcNow.ToString("O"));
+        }
+        catch { }
+    }
+
+    private async Task DownloadAndExtractAsync(
+        string displayName,
+        string url,
+        Func<string, bool> includeEntry,
+        IProgress<DownloadProgress>? progress,
+        StringBuilder? log,
+        object? logLock,
+        CancellationToken cancellationToken)
+    {
+        string zipPath = Path.Combine(ToolsDir, $".{displayName.ToLowerInvariant()}-{Guid.NewGuid():N}.zip");
+        LogLine(log, logLock, $"[setup] Downloading {displayName} from {url}");
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.UserAgent.ParseAdd("YtMp4/1.0 (+https://github.com/sacor10/ytmp4)");
+            using var resp = await HttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            resp.EnsureSuccessStatusCode();
+            long? total = resp.Content.Headers.ContentLength;
+
+            await using (var src = await resp.Content.ReadAsStreamAsync(cancellationToken))
+            await using (var dst = File.Create(zipPath))
+            {
+                var buffer = new byte[81920];
+                long readTotal = 0;
+                int lastPct = -1;
+                int read;
+                while ((read = await src.ReadAsync(buffer, cancellationToken)) > 0)
+                {
+                    await dst.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                    readTotal += read;
+                    int pct = total > 0 ? (int)(readTotal * 100 / total.Value) : -1;
+                    if (pct != lastPct)
+                    {
+                        lastPct = pct;
+                        string text = pct >= 0
+                            ? $"First-time setup: downloading {displayName}... {pct}%"
+                            : $"First-time setup: downloading {displayName}... {readTotal / (1024 * 1024)} MB";
+                        progress?.Report(new DownloadProgress(0, "", text, false) { IsInfoOnly = true });
+                    }
+                }
+            }
+
+            progress?.Report(new DownloadProgress(0, "", $"First-time setup: installing {displayName}...", false) { IsInfoOnly = true });
+            using (var zip = ZipFile.OpenRead(zipPath))
+            {
+                foreach (var entry in zip.Entries)
+                {
+                    if (string.IsNullOrEmpty(entry.Name) || !includeEntry(entry.FullName)) continue;
+                    entry.ExtractToFile(Path.Combine(ToolsDir, entry.Name), overwrite: true);
+                }
+            }
+            LogLine(log, logLock, $"[setup] Installed {displayName} to {ToolsDir}");
+        }
+        finally
+        {
+            TryDeleteFile(zipPath);
+        }
     }
 
     private static string? FindOnPath(string exeName)
@@ -128,6 +290,7 @@ public class DownloadService
             throw new DirectoryNotFoundException($"Output folder not found: {outputDir}");
 
         await EnsureYtDlpUpdatedAsync(progress, log, logLock, cancellationToken, force: false);
+        await EnsureToolsAsync(progress, log, logLock, cancellationToken);
 
         string ytDlpPath = GetYtDlpPath();
         if (!File.Exists(ytDlpPath))
@@ -444,6 +607,7 @@ public class DownloadService
         {
             if (!force && _ytDlpUpdateChecked) return;
 
+            Directory.CreateDirectory(ToolsDir);
             string targetPath = Path.Combine(ToolsDir, "yt-dlp.exe");
             bool fileExists = File.Exists(targetPath);
 

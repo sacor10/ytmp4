@@ -75,92 +75,26 @@ jobs:
 
           echo "value=$value" >> "$GITHUB_OUTPUT"
 
-      - name: Download yt-dlp
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "YtMp4/tools" | Out-Null
-          & ./.github/scripts/download-asset.ps1 `
-            -Repo "yt-dlp/yt-dlp" `
-            -Pattern "yt-dlp.exe" `
-            -OutDir "YtMp4/tools" `
-            -FallbackUrl "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-
-      - name: Download FFmpeg (shared build with DLLs)
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "YtMp4/tools" | Out-Null
-          & ./.github/scripts/download-asset.ps1 `
-            -Repo "BtbN/FFmpeg-Builds" `
-            -Tag "latest" `
-            -Pattern "ffmpeg-master-latest-win64-lgpl-shared.zip" `
-            -OutDir "." `
-            -FallbackUrl "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip"
-          Expand-Archive ffmpeg-master-latest-win64-lgpl-shared.zip -DestinationPath ffmpeg-tmp -Force
-          $bin = Get-ChildItem ffmpeg-tmp -Recurse -Directory -Filter bin | Select-Object -First 1
-          if (-not $bin) {
-            throw "Could not locate 'bin' directory inside FFmpeg archive"
-          }
-          Copy-Item "$($bin.FullName)/ffmpeg.exe" "YtMp4/tools/ffmpeg.exe" -Force
-          Copy-Item "$($bin.FullName)/*.dll"      "YtMp4/tools/" -Force
-          Remove-Item -Recurse -Force ffmpeg-tmp
-          Remove-Item -Force ffmpeg-master-latest-win64-lgpl-shared.zip
-
-      - name: Download Deno (JS runtime yt-dlp needs for YouTube signature extraction)
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "YtMp4/tools" | Out-Null
-          & ./.github/scripts/download-asset.ps1 `
-            -Repo "denoland/deno" `
-            -Pattern "deno-x86_64-pc-windows-msvc.zip" `
-            -OutDir "." `
-            -FallbackUrl "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
-          Expand-Archive deno-x86_64-pc-windows-msvc.zip -DestinationPath YtMp4/tools -Force
-          Remove-Item -Force deno-x86_64-pc-windows-msvc.zip
-
-      - name: Verify tools
-        shell: pwsh
-        run: |
-          $required = @("yt-dlp.exe", "ffmpeg.exe", "deno.exe")
-          foreach ($file in $required) {
-            $path = Join-Path "YtMp4/tools" $file
-            if (-not (Test-Path $path)) {
-              throw "Missing required tool: $path"
-            }
-            $size = (Get-Item $path).Length
-            if ($size -le 0) {
-              throw "Tool file $path is empty (0 bytes)"
-            }
-            Write-Host "Verified $path ($([math]::Round($size / 1MB, 2)) MB)"
-          }
-
-          $dlls = Get-ChildItem "YtMp4/tools" -Filter "*.dll"
-          if ($dlls.Count -lt 5) {
-            throw "Expected FFmpeg shared DLLs in YtMp4/tools, but found $($dlls.Count)"
-          }
-          Write-Host "Verified $($dlls.Count) FFmpeg DLLs in YtMp4/tools"
-
-          Write-Host "Testing binary execution to verify dynamic libraries..."
-          & YtMp4/tools/yt-dlp.exe --version
-          & YtMp4/tools/ffmpeg.exe -version | Select-Object -First 2
-          & YtMp4/tools/deno.exe --version
-
-      - name: Publish (self-contained, single-file, win-x64)
+      - name: Publish (self-contained, multi-file, win-x64)
+        # Not single-file: no self-extraction to %TEMP% on every launch, and
+        # far fewer antivirus heuristics. yt-dlp/ffmpeg/deno are fetched by the
+        # app on first run into %LOCALAPPDATA%\YtMp4\tools instead of bundled.
         shell: pwsh
         run: |
           dotnet publish YtMp4/YtMp4.csproj `
             -c Release `
             -r win-x64 `
             --self-contained true `
-            -p:PublishSingleFile=true `
-            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:PublishSingleFile=false `
+            -p:SatelliteResourceLanguages=en `
+            -p:DebugType=none `
             -o dist/app
 
       - name: Assemble package
         shell: pwsh
         run: |
           $ver = "${{ steps.ver.outputs.value }}"
-          New-Item -ItemType Directory -Force -Path "dist/app/tools" | Out-Null
-          Copy-Item -Path "YtMp4/tools/*" -Destination "dist/app/tools" -Recurse -Force
+          Copy-Item scripts/add-defender-exclusion.ps1 dist/app/ -Force
           @"
           YtMp4 v$ver - YouTube to MP4 Downloader
           ==========================================
@@ -168,15 +102,30 @@ jobs:
           2. Run YtMp4.exe
           3. Paste a YouTube URL, pick a save folder, click Download
 
-          No installation needed. Windows 10/11 x64 only.
+          No installation needed. First launch downloads yt-dlp + FFmpeg (~100 MB).
+          Windows 10/11 x64 only.
           "@ | Out-File -FilePath "dist/app/README.txt" -Encoding utf8
           Compress-Archive -Path "dist/app/*" -DestinationPath "dist/ytmp4.zip" -Force
           $mb = [math]::Round((Get-Item "dist/ytmp4.zip").Length / 1MB, 0)
           Write-Host "Package: ytmp4.zip ($mb MB)"
 
+      - name: Build setup wizard (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.value }}" "/DSourceDir=..\dist\app" installer\YtMp4.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          $mb = [math]::Round((Get-Item "dist/YtMp4-Setup.exe").Length / 1MB, 0)
+          Write-Host "Installer: YtMp4-Setup.exe ($mb MB)"
+
       - name: Create or update GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.value }}
-          files: dist/ytmp4.zip
+          files: |
+            dist/YtMp4-Setup.exe
+            dist/ytmp4.zip
           generate_release_notes: true

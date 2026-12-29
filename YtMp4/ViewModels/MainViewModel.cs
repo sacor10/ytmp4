@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -31,6 +32,9 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _speedText = string.Empty;
     [ObservableProperty] private bool _isDownloading;
     [ObservableProperty] private bool _isIndeterminate;
+
+    /// <summary>Shown when a failure looks like Microsoft Defender removed or blocked the tools.</summary>
+    [ObservableProperty] private bool _showDefenderFix;
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(PlayVideoCommand))]
@@ -105,7 +109,15 @@ public partial class MainViewModel : ObservableObject
         catch (Exception ex)
         {
             IsIndeterminate = false;
-            StatusText = $"Error: {ex.Message}";
+            if (_service.LooksLikeAntivirusBlock(ex))
+            {
+                ShowDefenderFix = true;
+                StatusText = "Windows Defender appears to be blocking YtMp4's tools.";
+            }
+            else
+            {
+                StatusText = $"Error: {ex.Message}";
+            }
         }
         finally
         {
@@ -165,4 +177,44 @@ public partial class MainViewModel : ObservableObject
     }
 
     private bool CanPlayVideo() => !string.IsNullOrEmpty(LastDownloadedFile) && File.Exists(LastDownloadedFile);
+
+    /// <summary>
+    /// Opt-in fallback for zip users: adds a Defender exclusion for the app and its tools
+    /// folder. Triggers a single UAC prompt; never runs without the user clicking it.
+    /// </summary>
+    [RelayCommand]
+    private void FixDefender()
+    {
+        string appDir = AppContext.BaseDirectory.TrimEnd('\\');
+        string dataDir = DownloadService.AppDataDir;
+        string cmd = $"Add-MpPreference -ExclusionPath '{appDir.Replace("'", "''")}','{dataDir.Replace("'", "''")}'";
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo("powershell.exe",
+                $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"{cmd}\"")
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            });
+            proc?.WaitForExit(30000);
+            if (proc is { HasExited: true, ExitCode: 0 })
+            {
+                ShowDefenderFix = false;
+                StatusText = "Defender exclusion added. Click Download to try again.";
+            }
+            else
+            {
+                StatusText = "Could not add the Defender exclusion.";
+            }
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            StatusText = "Cancelled — Defender exclusion not added.";
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Could not add the Defender exclusion: {ex.Message}";
+        }
+    }
 }

@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: sacor10.ytmp4
+PackageVersion: 1.2.0
+PackageLocale: en-US
+Publisher: sacor10
+PublisherUrl: https://sacor.xyz
+PackageName: YtMp4
+PackageUrl: https://sacor.xyz/ytmp4
+License: Proprietary
+ShortDescription: Download public YouTube videos as clean MP4 files using yt-dlp and FFmpeg.
+Tags:
+  - youtube
+  - mp4
+  - yt-dlp
+  - ffmpeg
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

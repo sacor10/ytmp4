@@ -89,13 +89,23 @@
         </Grid>
 
         <!-- Options row -->
-        <CheckBox Grid.Row="4"
+        <Grid Grid.Row="4">
+        <CheckBox HorizontalAlignment="Left"
                   Content="X.com compatible (H.264 + AAC, max 1080p)"
                   FontSize="12" Foreground="#555"
                   VerticalContentAlignment="Center"
                   IsChecked="{Binding IsXCompatible}"
                   IsEnabled="{Binding IsDownloading, Converter={StaticResource InvertBool}}"
                   ToolTip="X only plays H.264 video with AAC audio. Unchecked, you get the best stream YouTube has — often AV1 or VP9, which X rejects with &quot;Incompatible video codecs&quot;."/>
+            <!-- Fallback for zip users when Defender quarantines the tools (opt-in, one UAC prompt) -->
+            <TextBlock HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12"
+                       Visibility="{Binding ShowDefenderFix, Converter={StaticResource BoolToVisible}}">
+                <Hyperlink Command="{Binding FixDefenderCommand}"
+                           ToolTip="Adds a Windows Defender exclusion for YtMp4 and its tools folder. Windows will ask for permission.">
+                    <Run Text="⚠ Defender blocking YtMp4? Fix it"/>
+                </Hyperlink>
+            </TextBlock>
+        </Grid>
 
         <!-- Progress bar -->
         <ProgressBar Grid.Row="6"
